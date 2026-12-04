@@ -907,11 +907,15 @@ export async function taskInterruptionPresentations(db: Db, companyId: string, i
   }
   const offered = [...result].flatMap(([issueId, presentation]) => presentation?.canRetry ? [issueId] : []);
   if (offered.length) {
-    const { executionBlockerPredicate, getExecutionBlocker, restoreHoldReleasedForCurrentOwnerPredicate } =
+    const { executionBlockerPredicate, getExecutionBlocker, restoreHoldPredicate, restoreHoldReleasedForCurrentOwnerPredicate } =
       await import("./execution-blocker.js");
     const held = await db.selectDistinct({ issueId: issueRecoveryActions.sourceIssueId }).from(issueRecoveryActions).where(and(
       eq(issueRecoveryActions.companyId, companyId), inArray(issueRecoveryActions.sourceIssueId, offered),
-      executionBlockerPredicate(), not(restoreHoldReleasedForCurrentOwnerPredicate())));
+      executionBlockerPredicate(), not(restoreHoldReleasedForCurrentOwnerPredicate()),
+      // Restore holds, plus the legacy no-replay reconciliation hold (a lease-fenced
+      // cancel, LAC-9765). Other native holds keep their own Retry: widening past
+      // these two regresses "Retry is offered only when no automatic path exists".
+      or(restoreHoldPredicate(), eq(issueRecoveryActions.cause, "legacy_execution_requires_reconciliation"))));
     for (const { issueId } of held) {
       const blocker = await getExecutionBlocker(db, companyId, issueId);
       const presentation = result.get(issueId);
