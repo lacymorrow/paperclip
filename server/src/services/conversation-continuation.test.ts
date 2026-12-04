@@ -45,6 +45,37 @@ describePostgres("execution identity query contracts", () => {
       .where(and(eq(issueRecoveryActions.companyId, f.companyId), conversationRecoveryActionPredicate()));
     expect(matches).toEqual([{ id: actions[0].id }]);
   });
+  it("folds a lease-fenced cancel and keeps an ambiguous unacknowledged cancel held", async () => {
+    const f = await fixture();
+    // The fence writes `cancellation.source`, never an acknowledgement: the host
+    // stops its own adapter without asking it. An ordinary cancel with no
+    // acknowledgement is genuinely ambiguous and must stay held.
+    const cases = [
+      { name: "fenced", result: { cancellation: { source: "controller_lease", expected: false, initiator: { type: "system" },
+        reason: "Legacy controller lease lost (renewal_deadline)", recordedAt: new Date().toISOString() } }, foldable: true },
+      { name: "acknowledged", result: { executionCancellation: { state: "acknowledged" } }, foldable: true },
+      { name: "ambiguous", result: { cancellation: { source: "unknown", expected: false, initiator: { type: "system" },
+        reason: "Execution stopped without a recorded cancellation request", recordedAt: new Date().toISOString() } }, foldable: false },
+      { name: "operator stop", result: { cancellation: { source: "operator", expected: true, initiator: { type: "user" },
+        reason: "Stopped", recordedAt: new Date().toISOString() } }, foldable: false },
+      { name: "bare cancel", result: {}, foldable: false },
+    ];
+    const runs = [];
+    for (const entry of cases) {
+      const row = await run(f, { issueId: f.issueId });
+      await db.update(heartbeatRuns).set({ status: "cancelled", errorCode: "cancelled", error: "Cancelled", resultJson: entry.result })
+        .where(eq(heartbeatRuns.id, row.id));
+      runs.push({ ...entry, id: row.id });
+    }
+    const actions = await db.insert(issueRecoveryActions).values(runs.map((entry, index) => ({
+      companyId: f.companyId, sourceIssueId: f.issueId, kind: "active_run_watchdog", status: "resolved", ownerType: "board",
+      cause: "legacy_execution_requires_reconciliation", fingerprint: `fence-${index}`, evidence: { runId: entry.id }, nextAction: "Fixture",
+    }))).returning();
+    const matched = new Set((await db.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions)
+      .where(and(eq(issueRecoveryActions.companyId, f.companyId), conversationRecoveryActionPredicate()))).map(row => row.id));
+    expect(runs.map(entry => entry.name).filter((_, index) => matched.has(actions[index].id)))
+      .toEqual(runs.filter(entry => entry.foldable).map(entry => entry.name));
+  });
   it("preserves native issue precedence and does not broaden legacy spellings", async () => {
     const f = await fixture();
     await run(f, { issueId: f.issueId }, f.otherIssueId, process.pid);

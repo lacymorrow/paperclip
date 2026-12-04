@@ -160,8 +160,13 @@ const unpricedUsageWait = (reason: SQL, message: SQL) =>
 
 // Persisted wait messages can contain diagnostics. Ordinary task views expose
 // only these stable categories, never arbitrary payloads or source identifiers.
+/** A held execution that is not a workspace restore still has to explain why
+ * Retry went away, or the button simply vanishes with no reason on the card. */
+export const EXECUTION_RECOVERY_WAIT = "execution_recovery_required";
+
 const retryWaitMessages: Record<string, string> = {
   workspace_repair_required: "Retry is waiting for Paperclip to recover the saved files. Your message is saved.",
+  [EXECUTION_RECOVERY_WAIT]: "Retry is waiting for Paperclip to reconcile the previous execution. Your message is saved.",
   remote_cleanup: "Retry is waiting for the previous environment to stop. Your message is saved.",
   local_cleanup: "Retry is waiting for the previous execution to finish cleanup. Your message is saved.",
   cleanup_pending: "Retry is waiting for the previous execution to finish cleanup. Your message is saved.",
@@ -902,19 +907,22 @@ export async function taskInterruptionPresentations(db: Db, companyId: string, i
   }
   const offered = [...result].flatMap(([issueId, presentation]) => presentation?.canRetry ? [issueId] : []);
   if (offered.length) {
-    const { executionBlockerPredicate, getExecutionBlocker, restoreHoldPredicate, restoreHoldReleasedForCurrentOwnerPredicate } =
+    const { executionBlockerPredicate, getExecutionBlocker, restoreHoldReleasedForCurrentOwnerPredicate } =
       await import("./execution-blocker.js");
     const held = await db.selectDistinct({ issueId: issueRecoveryActions.sourceIssueId }).from(issueRecoveryActions).where(and(
       eq(issueRecoveryActions.companyId, companyId), inArray(issueRecoveryActions.sourceIssueId, offered),
-      executionBlockerPredicate(), not(restoreHoldReleasedForCurrentOwnerPredicate()), restoreHoldPredicate()));
+      executionBlockerPredicate(), not(restoreHoldReleasedForCurrentOwnerPredicate())));
     for (const { issueId } of held) {
       const blocker = await getExecutionBlocker(db, companyId, issueId);
       const presentation = result.get(issueId);
       if (!presentation || !blocker || blocker.canRetry) continue;
       presentation.canRetry = false;
       delete presentation.retryAction;
-      if (!presentation.retryWait && blocker.workspaceRecovery && blocker.workspaceRecovery.status !== "recovered")
+      if (presentation.retryWait) continue;
+      if (blocker.workspaceRecovery && blocker.workspaceRecovery.status !== "recovered")
         presentation.retryWait = { reason: "workspace_repair_required", message: retryWaitMessages.workspace_repair_required! };
+      else
+        presentation.retryWait = { reason: EXECUTION_RECOVERY_WAIT, message: retryWaitMessages[EXECUTION_RECOVERY_WAIT]! };
     }
   }
   // Redact each explanation with the registry of the run that recorded it: the

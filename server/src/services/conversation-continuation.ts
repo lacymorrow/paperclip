@@ -5,6 +5,7 @@ import { environmentLeases, heartbeatRunEvents, heartbeatRuns, issueRecoveryActi
 import { canonicalExecutionUuid } from "./execution-identity.js";
 import { readProcessStartedAt } from "./hot-restart.js";
 import { hasRemoteTerminationReceipt } from "./remote-execution-termination.js";
+import { CONTROLLER_LEASE_CANCELLATION_SOURCE } from "./run-cancellation.js";
 
 const LOCAL_CONVERSATION_ADAPTER_TYPES = [
   "claude_local", "codex_local", "cursor", "gemini_local", "opencode_local",
@@ -82,6 +83,15 @@ export async function runUsedConversationAdapter(db: Db, run: typeof heartbeatRu
 /** Only immutable run evidence can retire a historical conversation hold.
  * An agent's current adapter can differ from the one that executed this run.
  * Missing evidence retains the hold; the current agent is never a fallback.
+ *
+ * A cancelled run normally has to prove the adapter acknowledged the stop,
+ * because an ambiguous cancel can leave tool calls outstanding. A lost
+ * controller lease is the one cancel that cannot carry that proof: the host
+ * fences its own adapter without asking it, so no acknowledgement is ever
+ * written. `cancellation.source` is server-written and closed, so the fence is
+ * identifiable on its own evidence, which keeps an ordinary unacknowledged
+ * cancel held. Admitting it matches the position already taken for
+ * `interrupted` and `process_lost`, which are also unacknowledged stops.
  */
 export function conversationRecoveryActionPredicate() {
   return and(
@@ -104,6 +114,7 @@ export function conversationRecoveryActionPredicate() {
           eq(heartbeatRuns.status, "interrupted"),
           inArray(heartbeatRuns.errorCode, ["process_lost", "server_shutdown_interrupted", "execution_reconciliation_required"]),
           and(eq(heartbeatRuns.status, "cancelled"), sql`${heartbeatRuns.resultJson}->'executionCancellation'->>'state' = 'acknowledged'`),
+          and(eq(heartbeatRuns.status, "cancelled"), sql`${heartbeatRuns.resultJson}->'cancellation'->>'source' = ${CONTROLLER_LEASE_CANCELLATION_SOURCE}`),
         )}
     )`,
   );
