@@ -919,10 +919,16 @@ export async function taskInterruptionPresentations(db: Db, companyId: string, i
       presentation.canRetry = false;
       delete presentation.retryAction;
       if (presentation.retryWait) continue;
-      if (blocker.workspaceRecovery && blocker.workspaceRecovery.status !== "recovered")
-        presentation.retryWait = { reason: "workspace_repair_required", message: retryWaitMessages.workspace_repair_required! };
-      else
-        presentation.retryWait = { reason: EXECUTION_RECOVERY_WAIT, message: retryWaitMessages[EXECUTION_RECOVERY_WAIT]! };
+      // The blocker carries `workspaceRepairRequired` only on a restore hold, so
+      // its presence is the hold's own answer to which wait this is: a restore
+      // hold waits on the saved files even before it records any workspace
+      // recovery state. Everything else waits on execution reconciliation, which
+      // is the case that used to take Retry away with no reason at all.
+      const restoreWait = blocker.workspaceRepairRequired !== undefined
+        || (blocker.workspaceRecovery && blocker.workspaceRecovery.status !== "recovered");
+      presentation.retryWait = restoreWait
+        ? { reason: "workspace_repair_required", message: retryWaitMessages.workspace_repair_required! }
+        : { reason: EXECUTION_RECOVERY_WAIT, message: retryWaitMessages[EXECUTION_RECOVERY_WAIT]! };
     }
   }
   // Redact each explanation with the registry of the run that recorded it: the
