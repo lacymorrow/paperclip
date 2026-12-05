@@ -180,4 +180,34 @@ describe.skipIf(!support.supported)("Retry banner while another run owns the tas
       expect(wake).toMatchObject({ status: "skipped", error: "task_retry_superseded" });
     }, 60_000);
   });
+
+  // LAC-9765: a non-restore execution hold left `interruption.canRetry` true
+  // beside `executionBlocker.canRetry` false on the same issue read, so the card
+  // offered a Retry the server then refused. Both reads must agree, and a
+  // suppressed Retry must say what it is waiting for instead of vanishing.
+  describe.each([
+    { name: "a lease-fenced cancel's reconciliation hold", extra: {}, reason: "execution_recovery_required" },
+    { name: "an unsafe-archive restore hold", extra: { workspaceRestoreFailure: "restore_unsafe_archive" },
+      reason: "workspace_repair_required" },
+  ])("$name", ({ extra, reason }) => {
+    it("suppresses Retry with a reason and agrees with the execution blocker", async () => {
+      const f = await seed({ name: "fenced", lockOwner: null,
+        predecessor: { status: "cancelled", errorCode: "cancelled", error: "Cancelled",
+          startedAt: minutesAgo(20), finishedAt: minutesAgo(1), processPid: 4242, processStartedAt: minutesAgo(20),
+          resultJson: { cancellation: { source: "controller_lease", expected: false, initiator: { type: "system" },
+            reason: "Legacy controller lease lost (renewal_deadline)", recordedAt: minutesAgo(1).toISOString() } } },
+        expected: { state: "failed", canRetry: false, observed: "predecessor" } });
+      await db.insert(issueRecoveryActions).values({ companyId: f.companyId, sourceIssueId: f.issue.id,
+        kind: "active_run_watchdog", status: "resolved", ownerType: "system", returnOwnerAgentId: f.issue.assigneeAgentId,
+        cause: "legacy_execution_requires_reconciliation", fingerprint: `fence:${f.ids.predecessor}`,
+        nextAction: "Reconciling the previous execution.", resolvedAt: minutesAgo(1),
+        evidence: { runId: f.ids.predecessor, ...extra,
+          automaticRecovery: { policy: "preserve_without_replay_v1", replay: "blocked", actionOutcome: "unknown" } } });
+      const { getExecutionBlocker } = await import("../services/execution-blocker.js");
+      const blocker = await getExecutionBlocker(db, f.companyId, f.issue.id);
+      const list = (await taskInterruptionPresentations(db, f.companyId, [f.issue])).get(f.issue.id);
+      expect(blocker).toMatchObject({ canRetry: false });
+      expect(list).toMatchObject({ canRetry: blocker!.canRetry, retryWait: { reason } });
+    }, 60_000);
+  });
 });

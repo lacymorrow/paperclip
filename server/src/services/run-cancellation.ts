@@ -40,19 +40,24 @@ export function requestedRunCancellation(result: Run["resultJson"], reason: stri
   }, reason: reason.slice(0, 512), recordedAt: new Date().toISOString() };
 }
 
+/** The one `cancellation.source` a lost controller lease writes. Exported so
+ * that recovery predicates can key on the fence itself rather than on the
+ * generic `cancelled` status, which an operator Stop also produces. */
+export const CONTROLLER_LEASE_CANCELLATION_SOURCE = "controller_lease" satisfies CancellationSource;
+
 const LEGACY_CONTROLLER_LEASE_LOSS_CAUSES = ["renewal_rejected", "renewal_deadline", "renewal_error"] as const;
 export type LegacyControllerLeaseLossCause = typeof LEGACY_CONTROLLER_LEASE_LOSS_CAUSES[number];
 const controllerLeaseLossReason = (cause: LegacyControllerLeaseLossCause) => `Legacy controller lease lost (${cause})`;
 
 /** The host aborted its own adapter after losing durable run ownership. */
 export function controllerLeaseLossCancellation(cause: LegacyControllerLeaseLossCause): RunCancellation {
-  return { source: "controller_lease", expected: false, initiator: { type: "system" },
+  return { source: CONTROLLER_LEASE_CANCELLATION_SOURCE, expected: false, initiator: { type: "system" },
     reason: controllerLeaseLossReason(cause), recordedAt: new Date().toISOString() };
 }
 
 /** Closed cause label for diagnostics; only the server-written reason matches. */
 export function readControllerLeaseLossCause(cancellation: RunCancellation): LegacyControllerLeaseLossCause | null {
-  if (cancellation.source !== "controller_lease") return null;
+  if (cancellation.source !== CONTROLLER_LEASE_CANCELLATION_SOURCE) return null;
   return LEGACY_CONTROLLER_LEASE_LOSS_CAUSES.find(cause => cancellation.reason === controllerLeaseLossReason(cause)) ?? null;
 }
 
