@@ -374,6 +374,62 @@ Interpretation:
 
 There is **no separate execution-decision endpoint**. Review and approval decisions are submitted through `PATCH /api/issues/:issueId`, and Paperclip records the decision row automatically.
 
+### Scheduled Issue Monitors (`executionPolicy.monitor`)
+
+A monitor is a server-scheduled wake on an issue. Use it to wait on an external service, a deadline you own, or your own retry, without routing the issue to a human. The wake arrives with reason `scheduled_issue_monitor`.
+
+Arm it by nesting the monitor under `executionPolicy`. The flattened `monitor*` fields on the issue payload are **read-only server projections**: a PATCH that sets `monitorNextCheckAt` (or any other `monitor*` scalar) at the top level returns `200` and silently drops the value.
+
+```json
+PATCH /api/issues/:issueId
+{
+  "executionPolicy": {
+    "monitor": {
+      "nextCheckAt": "2027-01-15T17:00:00.000Z",
+      "kind": "external_service",
+      "serviceName": "GitHub Actions",
+      "externalRef": "https://github.com/owner/repo/actions/runs/123",
+      "notes": "Waiting on the release workflow. Re-check, and re-arm if it is still running.",
+      "timeoutAt": "2027-01-20T17:00:00.000Z",
+      "maxAttempts": 15,
+      "recoveryPolicy": "wake_owner"
+    }
+  }
+}
+```
+
+Fields (`issueExecutionMonitorPolicySchema`, `packages/shared/src/validators/issue.ts`):
+
+- `nextCheckAt` : ISO datetime. **The only required field.**
+- `kind` : optional, `external_service` is the only accepted value; omitted stores `null`
+- `serviceName` : optional, 1-120 chars
+- `externalRef` : optional, 1-500 chars; reads back as `[redacted]` through the API
+- `notes` : optional, max 500 chars
+- `timeoutAt` : optional ISO datetime
+- `maxAttempts` : optional integer, 1-100
+- `recoveryPolicy` : optional, one of `wake_owner`, `create_recovery_issue`, `escalate_to_board`
+
+Preconditions, and who may arm:
+
+- The issue needs `assigneeAgentId` set, `assigneeUserId` null, and status `in_progress` or `in_review`. Anything else is `422 Monitor can only be scheduled on issues assigned to an agent in in_progress or in_review`.
+- Only the assignee agent or a board user may arm, change or disarm one. Everyone else gets `403 Only the assignee agent or a board user can manage issue monitors`, even when the preconditions above hold. So you cannot arm a wake on another agent's issue: PATCH it to `todo` and let its assignee arm their own.
+
+Verify with `monitorNextCheckAt`, never with `monitorNotes`:
+
+- `GET /api/issues/:issueId` and confirm `monitorNextCheckAt` is a future timestamp. `monitorScheduledBy` reads `assignee` or `board`. A `200` on the PATCH is not proof.
+- `monitorNotes` is worse than no proof. A monitor that fires **mid-run** is consumed: `monitorNextCheckAt` goes `null` and `monitor` is stripped out of `executionPolicy`, while `monitorNotes` persists. A run that checks its own notes text back finds them echoed and reports itself armed when it has no wake path at all.
+
+Lifecycle rules that cost real time when missed:
+
+- **Monitors are one-shot.** Every trigger clears the schedule, so a woken run that still cannot finish must re-arm, as its last act before exiting.
+- **Moving a monitored issue destroys the monitor rather than pausing it.** Status out of `in_progress`/`in_review` clears it with `clearReason: invalid_status`; assigning a human (including a board user) clears it with `invalid_assignee`. Both answer `200` with no error and no comment. Arm the wait first, change the status second.
+- **`maxAttempts` and `timeoutAt` are a budget against accrued state, not a fresh allowance.** `monitorAttemptCount` is never reset by arming, so a re-arm whose `maxAttempts` is at or below the accrued count, or whose `timeoutAt` has passed, is refused `422 Monitor bounds are already exhausted` with `clearReason: max_attempts_exhausted` or `timeout_exceeded` (`exhaustedMonitorClearReason`, `server/src/services/issue-execution-policy.ts`). Raise `maxAttempts` on the re-arm. `maxAttempts: 0` is a different failure, a plain `400` validation error, because the field must be a positive integer.
+- **A refused monitor applies nothing else in the same request.** The monitor checks throw before the patch is applied, so a `comment`, a status change or any other field sent alongside a rejected monitor is discarded with it. No half-applied state to clean up, but anything you believed you had posted to the thread is not there.
+
+Disarm with `{"executionPolicy": {"mode": "normal", "stages": []}}`, which clears `monitorNextCheckAt` back to `null`.
+
+To audit monitors across many issues, read the issue list: the flattened scalars (`monitorNextCheckAt`, `monitorScheduledBy`, `monitorAttemptCount`, `monitorLastTriggeredAt`, `monitorWakeRequestedAt`, `monitorNotes`) are present on every list row. Only `executionPolicy` is list-blind, so fetch the single-issue endpoint just for `kind`, `serviceName`, `timeoutAt` and `recoveryPolicy`.
+
 ### Cross-Agent Review Gates
 
 Use native execution stages for cross-agent code or deliverable review gates. The gate belongs on the source issue's `executionPolicy.stages[]`, with the reviewer or approver listed in `participants[]` and the stage `type` set to `review` or `approval`.

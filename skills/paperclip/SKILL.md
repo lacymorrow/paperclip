@@ -118,6 +118,7 @@ Before ending any heartbeat, apply this final-disposition checklist:
 - `blocked`: work cannot continue until first-class `blockedByIssueIds` resolve or a named owner takes a concrete unblock action.
 - Delegated follow-up: create the follow-up issue directly, link it with `parentId`/`goalId`, and use blockers when the current issue must wait for that work.
 - Explicit continuation: keep the issue `in_progress` only when there is an active run, queued continuation, or monitor/recovery path that will wake the responsible assignee. Successful artifact work left in `in_progress` with no live path is invalid; update the status/path instead.
+- Arming that monitor: nest it under `executionPolicy.monitor`; a top-level `monitorNextCheckAt` returns `200` and is silently dropped. The shape, the `in_progress`/`in_review` precondition, the read-back that proves it is armed and the traps that fake one are in `references/api-reference.md`, under **Scheduled Issue Monitors**.
 
 When writing issue descriptions or comments, follow the ticket-linking rule in **Comment Style** below.
 
