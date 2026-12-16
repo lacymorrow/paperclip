@@ -67,6 +67,7 @@ export type {
   RunSetupTokenLoginOptions,
 } from "./setup-token-runner.js";
 import type { AdapterSessionCodec } from "@paperclipai/adapter-utils";
+import { readClaudeUsageBaseline } from "./parse.js";
 import { sessionCodec as acpxSessionCodec } from "@paperclipai/adapter-utils/acpx-engine/session-codec";
 import { normalizeAdapterExecutionTargetSessionIdentity } from "@paperclipai/adapter-utils/execution-target";
 
@@ -102,6 +103,7 @@ export const sessionCodec: AdapterSessionCodec = {
     const workspaceId = readNonEmptyString(record.workspaceId) ?? readNonEmptyString(record.workspace_id);
     const repoUrl = readNonEmptyString(record.repoUrl) ?? readNonEmptyString(record.repo_url);
     const repoRef = readNonEmptyString(record.repoRef) ?? readNonEmptyString(record.repo_ref);
+    const usageBaseline = readClaudeUsageBaseline(record.usageBaseline);
     return {
       sessionId,
       ...remoteSessionMetadata(record),
@@ -111,6 +113,7 @@ export const sessionCodec: AdapterSessionCodec = {
       ...(workspaceId ? { workspaceId } : {}),
       ...(repoUrl ? { repoUrl } : {}),
       ...(repoRef ? { repoRef } : {}),
+      ...(usageBaseline ? { usageBaseline } : {}),
     };
   },
   serialize(params: Record<string, unknown> | null) {
@@ -128,6 +131,7 @@ export const sessionCodec: AdapterSessionCodec = {
     const workspaceId = readNonEmptyString(params.workspaceId) ?? readNonEmptyString(params.workspace_id);
     const repoUrl = readNonEmptyString(params.repoUrl) ?? readNonEmptyString(params.repo_url);
     const repoRef = readNonEmptyString(params.repoRef) ?? readNonEmptyString(params.repo_ref);
+    const usageBaseline = readClaudeUsageBaseline(params.usageBaseline);
     return {
       sessionId,
       ...remoteSessionMetadata(params),
@@ -137,6 +141,7 @@ export const sessionCodec: AdapterSessionCodec = {
       ...(workspaceId ? { workspaceId } : {}),
       ...(repoUrl ? { repoUrl } : {}),
       ...(repoRef ? { repoRef } : {}),
+      ...(usageBaseline ? { usageBaseline } : {}),
     };
   },
   getDisplayId(params: Record<string, unknown> | null) {

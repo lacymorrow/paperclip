@@ -66,12 +66,123 @@ export function claudeModelReceipts(modelUsage: unknown) {
   return receipts.every((part) => part !== null) ? receipts : undefined;
 }
 
-export function parseClaudeStreamJson(stdout: string) {
-  return createClaudeStreamParser()(stdout);
+export function parseClaudeStreamJson(stdout: string, options: { resume?: ClaudeResume | null } = {}) {
+  return createClaudeStreamParser(options)(stdout);
+}
+
+type ClaudeModelTotals = UsageSummary & { cachedInputTokens: number; costUsd: number | null };
+
+/** The session's running totals as of the last result, persisted in `sessionParams`. */
+export type ClaudeUsageBaseline = {
+  sessionId: string;
+  costUsd: number | null;
+  models: Record<string, ClaudeModelTotals>;
+};
+
+export type ClaudeResume = { sessionId: string; baseline: ClaudeUsageBaseline | null };
+
+const TOKEN_KEYS = ["inputTokens", "cachedInputTokens", "outputTokens"] as const;
+
+function finiteCost(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null;
+}
+
+export function readClaudeUsageBaseline(value: unknown): ClaudeUsageBaseline | null {
+  const record = parseObject(value);
+  const sessionId = asString(record.sessionId, "");
+  if (!sessionId) return null;
+  const models = Object.entries(parseObject(record.models)).map(([model, raw]) => {
+    const entry = parseObject(raw);
+    return [model, {
+      inputTokens: asNumber(entry.inputTokens, 0),
+      cachedInputTokens: asNumber(entry.cachedInputTokens, 0),
+      outputTokens: asNumber(entry.outputTokens, 0),
+      costUsd: finiteCost(entry.costUsd),
+    }] as const;
+  });
+  if (!models.length) return null;
+  return { sessionId, costUsd: finiteCost(record.costUsd), models: Object.fromEntries(models) };
+}
+
+function claudeSessionTotals(
+  sessionId: string | null,
+  result: Record<string, unknown>,
+): ClaudeUsageBaseline | null {
+  const models: Record<string, ClaudeModelTotals> = {};
+  for (const [model, raw] of Object.entries(parseObject(result.modelUsage))) {
+    const usage = claudeModelUsageTotals({ [model]: raw });
+    if (!usage) continue;
+    models[model] = {
+      ...usage,
+      cachedInputTokens: usage.cachedInputTokens ?? 0,
+      costUsd: finiteCost(parseObject(raw).costUSD),
+    };
+  }
+  if (!sessionId || !Object.keys(models).length) return null;
+  return { sessionId, costUsd: finiteCost(result.total_cost_usd), models };
+}
+
+function tokenSum(usage: UsageSummary): number {
+  return usage.inputTokens + (usage.cachedInputTokens ?? 0) + usage.outputTokens;
+}
+
+/** `total - base` per model; null when any counter went backwards. */
+function subtractTotals(total: ClaudeUsageBaseline, base: ClaudeUsageBaseline) {
+  const usage = { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0 };
+  const receipts: Array<{ model: string; usage: UsageSummary; costUsd: number }> = [];
+  let receiptsComplete = true;
+  for (const model of new Set([...Object.keys(base.models), ...Object.keys(total.models)])) {
+    const next = total.models[model];
+    const previous = base.models[model];
+    if (!next) return null;
+    const delta = { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0 };
+    for (const key of TOKEN_KEYS) {
+      delta[key] = next[key] - (previous?.[key] ?? 0);
+      if (delta[key] < 0) return null;
+      usage[key] += delta[key];
+    }
+    if (tokenSum(delta) === 0) continue;
+    const costUsd = next.costUsd === null || previous?.costUsd === null
+      ? null
+      : next.costUsd - (previous?.costUsd ?? 0);
+    if (costUsd === null || costUsd < 0) receiptsComplete = false;
+    else receipts.push({ model, usage: delta, costUsd });
+  }
+  const costUsd = total.costUsd === null || base.costUsd === null || total.costUsd < base.costUsd
+    ? null
+    : total.costUsd - base.costUsd;
+  return { usage, costUsd, usageByModel: receiptsComplete && receipts.length ? receipts : undefined };
+}
+
+/**
+ * On `--resume` the CLI's `modelUsage` and `total_cost_usd` are the session's
+ * running totals, while `usage` and the per-message counts cover this run only
+ * (LAC-10315). `own` is those per-run counts: complete for input and cache
+ * tokens, but it can undercount output, so the totals delta is preferred.
+ *
+ * The CLI does not always restore the counter, and a baseline can be missing or
+ * behind, so the totals are only trusted when they agree with `own`.
+ */
+function claudeResumedAccounting(
+  total: ClaudeUsageBaseline,
+  own: UsageSummary,
+  resume: ClaudeResume,
+) {
+  if (tokenSum(own) === 0) {
+    return { usage: own, costUsd: 0, usageByModel: undefined, usageBaseline: resume.baseline ?? total };
+  }
+  const base = resume.baseline?.sessionId === resume.sessionId ? resume.baseline : null;
+  const delta = base ? subtractTotals(total, base) : null;
+  if (delta && tokenSum(delta.usage) >= tokenSum(own) * 0.9) {
+    return { ...delta, usageBaseline: total };
+  }
+  const totalTokens = Object.values(total.models).reduce((sum, entry) => sum + tokenSum(entry), 0);
+  if (totalTokens <= tokenSum(own) * 1.1) return null; // counter not restored: totals are per-run
+  return { usage: own, costUsd: null, usageByModel: undefined, usageBaseline: total };
 }
 
 /** Consume complete JSONL records once, retaining protocol accounting state. */
-export function createClaudeStreamParser() {
+export function createClaudeStreamParser(options: { resume?: ClaudeResume | null } = {}) {
   let sessionId: string | null = null;
   let model = "";
   let finalResult: Record<string, unknown> | null = null;
@@ -145,6 +256,8 @@ export function createClaudeStreamParser() {
         costUsd: null as number | null,
         usage: messageUsage.size ? { ...observedTotals } : null,
         usageBasis: "per_run" as const,
+        usageByModel: undefined,
+        usageBaseline: null as ClaudeUsageBaseline | null,
         summary: assistantTexts.join("\n\n").trim(),
         resultJson: null as Record<string, unknown> | null,
         promptBlockedReason,
@@ -159,19 +272,42 @@ export function createClaudeStreamParser() {
       outputTokens: asNumber(usageObj.output_tokens, 0),
     };
     const costRaw = finalResult.total_cost_usd;
-    const costUsd = typeof costRaw === "number" && Number.isFinite(costRaw) ? costRaw : null;
+    let costUsd = typeof costRaw === "number" && Number.isFinite(costRaw) ? costRaw : null;
+    let perRunUsage = usage;
+    let usageByModel = claudeModelReceipts(finalResult.modelUsage);
+    const total = claudeSessionTotals(sessionId, finalResult);
+    let usageBaseline = total;
+    let resultJson = finalResult;
+    if (total && options.resume) {
+      const own = {
+        inputTokens: Math.max(
+          observedTotals.inputTokens,
+          asNumber(usageObj.input_tokens, 0) + asNumber(usageObj.cache_creation_input_tokens, 0),
+        ),
+        cachedInputTokens: Math.max(observedTotals.cachedInputTokens, asNumber(usageObj.cache_read_input_tokens, 0)),
+        outputTokens: Math.max(observedTotals.outputTokens, asNumber(usageObj.output_tokens, 0)),
+      };
+      const resumed = claudeResumedAccounting(total, own, options.resume);
+      if (resumed) {
+        ({ usage: perRunUsage, costUsd, usageByModel, usageBaseline } = resumed);
+        // Cost readers fall back to resultJson, so it must not keep the session total.
+        resultJson = { ...finalResult, total_cost_usd: costUsd, session_total_cost_usd: total.costUsd };
+      }
+    }
     const summary = asString(finalResult.result, assistantTexts.join("\n\n")).trim();
 
     return {
       sessionId,
       model,
       costUsd,
-      usage,
-      // modelUsage covers exactly this CLI invocation, so mark it per-run to
-      // keep the server from applying its session-cumulative delta heuristic.
+      usage: perRunUsage,
+      usageByModel,
+      usageBaseline,
+      // Already reduced to this run above, so mark it per-run to keep the
+      // server from applying its session-cumulative delta heuristic.
       usageBasis: "per_run" as const,
       summary,
-      resultJson: finalResult,
+      resultJson,
       promptBlockedReason,
     };
   };
