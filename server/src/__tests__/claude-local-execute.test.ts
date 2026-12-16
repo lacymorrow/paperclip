@@ -299,6 +299,24 @@ console.log(JSON.stringify({ type: "result", session_id: "22222222-2222-4222-822
   await fs.chmod(commandPath, 0o755);
 }
 
+// Like the real CLI on --resume: modelUsage and total_cost_usd are the session's
+// running totals, `usage` is this invocation's (LAC-10315).
+async function writeCumulativeUsageClaudeCommand(commandPath: string): Promise<void> {
+  const script = `#!/usr/bin/env node
+if (process.argv.includes("--version")) { console.log("2.1.347 (Claude Code)"); process.exit(0); }
+require("node:fs").readFileSync(0, "utf8");
+const n = process.argv.includes("--resume") ? 2 : 1;
+const session_id = "11111111-1111-4111-8111-111111111111";
+console.log(JSON.stringify({ type: "system", subtype: "init", session_id, model: "claude-sonnet" }));
+console.log(JSON.stringify({ type: "result", subtype: "success", session_id, result: "ok", num_turns: 1, duration_api_ms: 1,
+  total_cost_usd: n * 0.25,
+  usage: { input_tokens: 10, cache_read_input_tokens: 100, output_tokens: 5 },
+  modelUsage: { "claude-sonnet": { inputTokens: n * 10, cacheReadInputTokens: n * 100, outputTokens: n * 5, costUSD: n * 0.25 } } }));
+`;
+  await fs.writeFile(commandPath, script, "utf8");
+  await fs.chmod(commandPath, 0o755);
+}
+
 async function setupExecuteEnv(
   root: string,
   options?: { commandWriter?: (commandPath: string) => Promise<void> },
@@ -534,6 +552,35 @@ describe("claude execute", () => {
       expect(captured.argv).not.toContain("-");
       expect(captured.prompt).toContain("Do work.");
       expect(captured.argv).toContain("--append-system-prompt-file");
+    } finally {
+      restore();
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("records only the resumed run's usage, using the baseline from the previous run", async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-claude-exec-usage-"));
+    const { workspace, commandPath, restore } = await setupExecuteEnv(root, {
+      commandWriter: writeCumulativeUsageClaudeCommand,
+    });
+    const run = (runId: string, sessionId: string | null, sessionParams: Record<string, unknown> | null) =>
+      execute({
+        runId,
+        agent: { id: "agent-1", companyId: "co-1", name: "Test", adapterType: "claude_local", adapterConfig: { engine: "cli" } },
+        runtime: { sessionId, sessionParams, sessionDisplayId: null, taskKey: null },
+        config: { engine: "cli", command: commandPath, cwd: workspace, promptTemplate: "Do work." },
+        context: {},
+        authToken: "tok",
+        onLog: async () => {},
+        onMeta: async () => {},
+      });
+    try {
+      const first = await run("run-usage-1", null, null);
+      const second = await run("run-usage-2", first.sessionId ?? null, first.sessionParams ?? null);
+      expect(second.usage).toEqual({ inputTokens: 10, cachedInputTokens: 100, outputTokens: 5 });
+      expect(second.costUsd).toBe(0.25);
+      expect(second.resultJson).toMatchObject({ total_cost_usd: 0.25, session_total_cost_usd: 0.5 });
+      expect(second.sessionParams?.usageBaseline).toMatchObject({ costUsd: 0.5 });
     } finally {
       restore();
       await fs.rm(root, { recursive: true, force: true });

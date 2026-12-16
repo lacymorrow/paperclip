@@ -70,6 +70,7 @@ import {
 import {
   claudeModelUsageTotals,
   claudeModelReceipts,
+  readClaudeUsageBaseline,
   parseClaudeStreamJson, createClaudeStreamParser,
   describeClaudeFailure,
   detectClaudeLoginRequired,
@@ -992,13 +993,16 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         });
       }
 
-      const consumeAccounting = createClaudeStreamParser();
+      const resume = resumeSessionId
+        ? { sessionId: resumeSessionId, baseline: readClaudeUsageBaseline(runtimeSessionParams.usageBaseline) }
+        : null;
+      const consumeAccounting = createClaudeStreamParser({ resume });
       const accountingLog = createUsageCheckpointLog(onLog, ctx.onUsage, stdout => {
         const parsed = consumeAccounting(stdout);
         return { usage: parsed.usage ?? undefined, usageBasis: "per_run", costUsd: parsed.costUsd,
           provider: "anthropic", biller: isBedrockAuth(effectiveEnv) ? "aws_bedrock" : "anthropic",
           billingType, model: Object.keys(parseObject(parsed.resultJson?.modelUsage)).length > 1 ? "mixed" : parsed.model || model,
-            usageByModel: claudeModelReceipts(parsed.resultJson?.modelUsage), complete: parsed.resultJson !== null };
+            usageByModel: parsed.usageByModel, complete: parsed.resultJson !== null };
       });
       const proc = await runAdapterExecutionTargetProcess(runId, runtimeExecutionTarget, command, args, {
         onProcessStopped: providerStop.beginInvocation(),
@@ -1020,7 +1024,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       });
       await accountingLog.flush();
 
-      const parsedStream = parseClaudeStreamJson(proc.stdout);
+      const parsedStream = parseClaudeStreamJson(proc.stdout, { resume });
       const parsed = parsedStream.resultJson ?? parseJson(proc.stdout);
       return { proc, parsedStream, parsed };
     };
@@ -1057,7 +1061,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
           provider: "anthropic",
           biller: isBedrockAuth(effectiveEnv) ? "aws_bedrock" : "anthropic",
           model: Object.keys(parseObject(parsedStream.resultJson?.modelUsage)).length > 1 ? "mixed" : parsedStream.model || model,
-          usageByModel: claudeModelReceipts(parsedStream.resultJson?.modelUsage),
+          usageByModel: parsedStream.usageByModel,
           billingType,
           costUsd: parsedStream.costUsd,
           errorMessage: `Timed out after ${timeoutSec}s`,
@@ -1127,7 +1131,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
           provider: "anthropic",
           biller: isBedrockAuth(effectiveEnv) ? "aws_bedrock" : "anthropic",
           model: Object.keys(parseObject(parsedStream.resultJson?.modelUsage)).length > 1 ? "mixed" : parsedStream.model || model,
-          usageByModel: claudeModelReceipts(parsedStream.resultJson?.modelUsage),
+          usageByModel: parsedStream.usageByModel,
           billingType,
           costUsd: parsedStream.costUsd,
           errorMessage: fallbackErrorMessage,
@@ -1198,6 +1202,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       const resolvedSessionParams = resolvedSessionId
         ? ({
           sessionId: resolvedSessionId,
+          ...(parsedStream.usageBaseline ? { usageBaseline: parsedStream.usageBaseline } : {}),
           ...(sshSessionState ? { sshClaudeConversationId: sshSessionState.conversationId, sshClaudeAccountScope: sshSessionState.scope } : {}),
           cwd,
           promptBundleKey: promptBundle.bundleKey,
@@ -1315,7 +1320,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         retryNotBefore: transientRetryNotBefore ? transientRetryNotBefore.toISOString() : null,
         errorMeta,
         usage,
-        usageByModel: claudeModelReceipts(parsed.modelUsage),
+        usageByModel: parsedStream.resultJson ? parsedStream.usageByModel : claudeModelReceipts(parsed.modelUsage),
         ...(usageBasis ? { usageBasis } : {}),
         sessionId: resolvedSessionId,
         sessionParams: resolvedSessionParams,
