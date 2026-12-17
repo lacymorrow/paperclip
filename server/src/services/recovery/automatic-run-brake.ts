@@ -4,6 +4,7 @@ import { logger } from "../../middleware/logger.js";
 import { PERSON_WAKE_REASONS } from "../heartbeat/queued-run-dispatch-order.js";
 import { isPersonOwnedFailureCode, isRecoveryRun, isRestartClassFailureCode } from "../continuation-cause.js";
 import { ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE } from "../environment-provider-unavailable-error.js";
+import { NETWORK_FAULT_HOLD, networkFaultHoldUntil, type NetworkFaultRunRow } from "./network-fault-hold.js";
 
 export const AUTOMATIC_RUN_BRAKE = {
   windowMs: 10 * 60_000,
@@ -221,6 +222,7 @@ export function createAutomaticRunBrake(options: { loadRules?: () => Promise<Aut
   const personOrigin = boundedMap<string, boolean>(AUTOMATIC_RUN_BRAKE.maxRuns);
   const wakes = boundedMap<string, number>(AUTOMATIC_RUN_BRAKE.maxCompanies);
   let evictedWakeAt: number | null = null;
+  const networkHolds = boundedMap<string, { readAt: number; until: number }>(AUTOMATIC_RUN_BRAKE.maxCompanies);
   let rulesFailureLogged = false;
 
   async function rulesOrNull() {
@@ -524,6 +526,11 @@ export function createAutomaticRunBrake(options: { loadRules?: () => Promise<Aut
 
   async function reserveStart(db: Db, run: AutomaticRunFacts, options: { personOrigin?: boolean } = {}): Promise<AutomaticRunStartSlot> {
     if (!isAutomaticRun(run)) return NOT_HELD;
+    const networkHoldAt = await networkFaultHoldAt(db, run.companyId);
+    if (networkHoldAt > Date.now() && !(options.personOrigin ?? await isPersonOrigin(db, run))) {
+      scheduleWake(run.companyId, networkHoldAt);
+      return { held: true };
+    }
     const cached = companies.get(run.companyId);
     if (cached && cached.snapshot.state === "closed" && Date.now() - cached.readAt < AUTOMATIC_RUN_BRAKE.cacheTtlMs) return NOT_HELD;
     if (options.personOrigin ?? await isPersonOrigin(db, run)) return NOT_HELD;
@@ -542,12 +549,31 @@ export function createAutomaticRunBrake(options: { loadRules?: () => Promise<Aut
     return (await reserveStart(db, run, options)).held;
   }
 
-  function held(entry: CacheEntry): AutomaticRunStartSlot {
+  /** LAC-10377: failure-side hold for an intermittent uplink. Cached so a burst reads once. */
+  async function networkFaultHoldAt(db: Db, companyId: string): Promise<number> {
+    const cachedHold = networkHolds.get(companyId);
     const now = Date.now();
-    const nextProbeAt = entry.snapshot.nextProbeAt ? entry.snapshot.nextProbeAt.getTime() - entry.skewMs : 0;
-    const due = entry.snapshot.state === "open" ? Math.max(entry.heldUntil, nextProbeAt) : entry.heldUntil;
-    const at = due - now < 1_000 ? now + AUTOMATIC_RUN_BRAKE.probeIntervalMs : due;
-    const known = wakes.get(entry.snapshot.companyId);
+    if (cachedHold && now - cachedHold.readAt < NETWORK_FAULT_HOLD.cacheTtlMs) return cachedHold.until;
+    const result = await db.execute(sql`
+      select status, error, started_at, finished_at from heartbeat_runs
+      where company_id = ${companyId}
+        and (status = 'running' or finished_at >= now() - ${`${NETWORK_FAULT_HOLD.lookbackMs} milliseconds`}::interval)
+      order by coalesce(finished_at, started_at) desc nulls last
+      limit ${NETWORK_FAULT_HOLD.rowLimit}`);
+    const rows: NetworkFaultRunRow[] = [...result].map((row: Record<string, unknown>) => ({
+      status: String(row.status),
+      error: typeof row.error === "string" ? row.error : null,
+      startedAt: row.started_at ? new Date(row.started_at as string) : null,
+      finishedAt: row.finished_at ? new Date(row.finished_at as string) : null,
+    }));
+    const until = networkFaultHoldUntil(rows, now);
+    networkHolds.set(companyId, { readAt: now, until });
+    return until;
+  }
+
+  function scheduleWake(companyId: string, at: number) {
+    const now = Date.now();
+    const known = wakes.get(companyId);
     if (known === undefined && wakes.size >= AUTOMATIC_RUN_BRAKE.maxCompanies) {
       const [oldest] = wakes.entries();
       if (oldest) {
@@ -555,7 +581,15 @@ export function createAutomaticRunBrake(options: { loadRules?: () => Promise<Aut
         wakes.delete(oldest[0]);
       }
     }
-    if (known === undefined || known <= now || at < known) wakes.set(entry.snapshot.companyId, at);
+    if (known === undefined || known <= now || at < known) wakes.set(companyId, at);
+  }
+
+  function held(entry: CacheEntry): AutomaticRunStartSlot {
+    const now = Date.now();
+    const nextProbeAt = entry.snapshot.nextProbeAt ? entry.snapshot.nextProbeAt.getTime() - entry.skewMs : 0;
+    const due = entry.snapshot.state === "open" ? Math.max(entry.heldUntil, nextProbeAt) : entry.heldUntil;
+    const at = due - now < 1_000 ? now + AUTOMATIC_RUN_BRAKE.probeIntervalMs : due;
+    scheduleWake(entry.snapshot.companyId, at);
     return { held: true };
   }
 
