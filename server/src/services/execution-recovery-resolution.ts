@@ -661,6 +661,8 @@ export async function deliverReconciledExecutions(
                   executionRunId: null,
                   checkoutRunId: null,
                   updatedAt: now,
+                  blockedTransitionAt: now,
+                  blockedOwnerNotifiedAt: null,
                 })
                 .where(and(eq(issues.companyId, action.companyId), eq(issues.id, currentTask.id)))
                 .returning();
@@ -1061,6 +1063,13 @@ export async function settleUnrecoverableExecutions(
               executionRunId: null,
               checkoutRunId: null,
               updatedAt: now,
+              // Stamp the transition the same way issueService.update does.
+              // `blockedTransitionAt` gates the routable-blocked unblock
+              // request and every blocked-age read, so a raw writer that skips
+              // it makes the park invisible to both.
+              ...(task.status !== "blocked"
+                ? { blockedTransitionAt: now, blockedOwnerNotifiedAt: null }
+                : {}),
             })
             .where(eq(issues.id, task.id)).returning();
           await emitSystemTaskBlockedAfterCommit(tx, projected!, task.status);

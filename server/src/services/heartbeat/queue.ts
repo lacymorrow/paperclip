@@ -5646,6 +5646,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                     executionAgentNameKey: null,
                     executionLockedAt: null,
                     updatedAt: now,
+                    // Stamp the transition the same way issueService.update
+                    // does; blocked-age reads and the unblock request need it.
+                    blockedTransitionAt: now,
+                    blockedOwnerNotifiedAt: null,
                   })
                   .where(eq(issues.id, issue.id))
                   .returning();
