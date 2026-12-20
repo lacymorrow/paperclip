@@ -661,6 +661,8 @@ export async function deliverReconciledExecutions(
                   executionRunId: null,
                   checkoutRunId: null,
                   updatedAt: now,
+                  blockedTransitionAt: now,
+                  blockedOwnerNotifiedAt: null,
                 })
                 .where(and(eq(issues.companyId, action.companyId), eq(issues.id, currentTask.id)))
                 .returning();
