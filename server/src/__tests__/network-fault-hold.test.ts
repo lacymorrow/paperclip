@@ -6,6 +6,12 @@ const ENOTFOUND = "API Error: Can't reach the API server (ENOTFOUND)";
 // LAC-10516: the exact string on all 1165 terminations of the 2026-12-18..19 window.
 const ECONNREFUSED =
   "Claude run failed: subtype=success: API Error: Connection refused \u2014 a firewall or proxy may be blocking it (ECONNREFUSED)";
+// LAC-10516: git's wording for the same outage. Preparing a managed worktree clones over https,
+// so these carry no errno at all. 75 + 2 rows over 30 days, clustered on 2026-12-15..16.
+const GIT_UNRESOLVED =
+  'Failed to prepare managed worktree for "https://github.com/lacymorrow/toh-new": fatal: unable to access: Could not resolve host: github.com';
+const GIT_REFUSED =
+  'Failed to prepare managed worktree: fatal: unable to access: Couldn\'t connect to server';
 const fault = (minAgo: number, status = "failed", error = ENOTFOUND): NetworkFaultRunRow => ({
   status, error, startedAt: new Date(NOW - (minAgo + 5) * 60_000), finishedAt: new Date(NOW - minAgo * 60_000),
 });
@@ -25,7 +31,9 @@ describe("isNetworkFaultText", () => {
     "API Error: connection refused",
     "read ECONNRESET",
     "connect EHOSTUNREACH 192.168.1.2:443",
-    "connect ETIMEDOUT 160.79.104.10:443",
+    GIT_UNRESOLVED,
+    GIT_REFUSED,
+    "fatal: unable to access 'https://github.com/x/y': Couldn\u2019t connect to server",
   ])("classifies %s as a network fault", (error) => {
     expect(isNetworkFaultText(error)).toBe(true);
   });
@@ -36,6 +44,14 @@ describe("isNetworkFaultText", () => {
       expect(isNetworkFaultText(error)).toBe(false);
     },
   );
+
+  // Deliberate exclusion, asserted so a future widening has to argue with the evidence rather
+  // than add it back silently: ETIMEDOUT measured ZERO rows in 30 days on this fleet, and it is
+  // the shape a wedged control-plane database writes. Backing automatic runs off that signal
+  // would quiet the fleet on the one fault that is not the uplink.
+  it("excludes ETIMEDOUT on purpose: 0 rows in 30 days, and it is the wedged-database shape", () => {
+    expect(isNetworkFaultText("connect ETIMEDOUT 160.79.104.10:443")).toBe(false);
+  });
 });
 
 describe("networkFaultHoldUntil", () => {
@@ -109,6 +125,11 @@ describe("networkFaultHoldUntil", () => {
 
   it("holds across the two wordings mixed, as the window itself was (1169 ECONNREFUSED + 7 ENOTFOUND)", () => {
     const rows = [fault(1, "failed", ECONNREFUSED), fault(10, "failed", ENOTFOUND), fault(20, "failed", ECONNREFUSED)];
+    expect(networkFaultHoldUntil(rows, NOW)).toBe(NOW - 60_000 + NETWORK_FAULT_HOLD.baseMs);
+  });
+
+  it("holds a worktree-prepare cluster, which carries git's wording and no errno (2026-12-15..16, 77 rows)", () => {
+    const rows = [fault(1, "failed", GIT_UNRESOLVED), fault(10, "failed", GIT_UNRESOLVED), fault(20, "failed", GIT_REFUSED)];
     expect(networkFaultHoldUntil(rows, NOW)).toBe(NOW - 60_000 + NETWORK_FAULT_HOLD.baseMs);
   });
 });

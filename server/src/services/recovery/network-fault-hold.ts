@@ -33,8 +33,20 @@ export const NETWORK_FAULT_HOLD = {
 // reworded to "Connection refused ... (ECONNREFUSED)" and the gate saw nothing: 1187 unheld
 // automatic retries in 22h on 2026-12-18..19, 0 successes, 1169 of them ECONNREFUSED. Match the
 // error CODE and the prose, because either half of the adapter's wording can change alone.
+//
+// The last two alternatives are GIT's wording, not the adapter's. Preparing a managed worktree
+// clones over https, so the same uplink outage is also reported by git and never carries an
+// errno at all. Measured over 30 days on this company's heartbeat_runs: 75 rows
+// "Could not resolve host", 2 "Couldn't connect to server", clustered on 12-15/12-16 (37 of
+// them automatic retries, 3 agents), and none of the 77 was a branch or repo defect.
+//
+// ETIMEDOUT and EAI_AGAIN are deliberately absent as additions. Both measured ZERO rows in
+// those 30 days, so neither buys anything, and ETIMEDOUT is the shape a WEDGED CONTROL-PLANE
+// DATABASE writes. Classifying that as an uplink fault would back the fleet off the very
+// signal that says the database is stuck. EAI_AGAIN and ENODATA stay only because LAC-10377
+// shipped them; narrowing an already-live classifier is not this ticket.
 const NETWORK_FAULT_RE =
-  /\b(?:ENOTFOUND|EAI_AGAIN|ENODATA|ENETDOWN|ENETUNREACH|ECONNREFUSED|ECONNRESET|EHOSTUNREACH|ETIMEDOUT)\b|connection refused/i;
+  /\b(?:ENOTFOUND|EAI_AGAIN|ENODATA|ENETDOWN|ENETUNREACH|ECONNREFUSED|ECONNRESET|EHOSTUNREACH)\b|connection refused|could not resolve host|couldn['\u2019]t connect to server/i;
 
 export type NetworkFaultRunRow = {
   status: string;
