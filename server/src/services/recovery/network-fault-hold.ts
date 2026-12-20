@@ -29,7 +29,12 @@ export const NETWORK_FAULT_HOLD = {
   rowLimit: 60,
 } as const;
 
-const NETWORK_FAULT_RE = /\b(?:ENOTFOUND|EAI_AGAIN|ENODATA|ENETDOWN|ENETUNREACH)\b/;
+// LAC-10516: the first cut listed only the codes seen in the 2026-12-14 window. The adapter
+// reworded to "Connection refused ... (ECONNREFUSED)" and the gate saw nothing: 1187 unheld
+// automatic retries in 22h on 2026-12-18..19, 0 successes, 1169 of them ECONNREFUSED. Match the
+// error CODE and the prose, because either half of the adapter's wording can change alone.
+const NETWORK_FAULT_RE =
+  /\b(?:ENOTFOUND|EAI_AGAIN|ENODATA|ENETDOWN|ENETUNREACH|ECONNREFUSED|ECONNRESET|EHOSTUNREACH|ETIMEDOUT)\b|connection refused/i;
 
 export type NetworkFaultRunRow = {
   status: string;

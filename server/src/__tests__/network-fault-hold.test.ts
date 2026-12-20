@@ -1,16 +1,41 @@
 import { describe, expect, it } from "vitest";
-import { NETWORK_FAULT_HOLD, networkFaultHoldUntil, type NetworkFaultRunRow } from "../services/recovery/network-fault-hold.js";
+import { isNetworkFaultText, NETWORK_FAULT_HOLD, networkFaultHoldUntil, type NetworkFaultRunRow } from "../services/recovery/network-fault-hold.js";
 
 const NOW = Date.parse("2026-12-16T12:00:00Z");
 const ENOTFOUND = "API Error: Can't reach the API server (ENOTFOUND)";
-const fault = (minAgo: number, status = "failed"): NetworkFaultRunRow => ({
-  status, error: ENOTFOUND, startedAt: new Date(NOW - (minAgo + 5) * 60_000), finishedAt: new Date(NOW - minAgo * 60_000),
+// LAC-10516: the exact string on all 1165 terminations of the 2026-12-18..19 window.
+const ECONNREFUSED =
+  "Claude run failed: subtype=success: API Error: Connection refused \u2014 a firewall or proxy may be blocking it (ECONNREFUSED)";
+const fault = (minAgo: number, status = "failed", error = ENOTFOUND): NetworkFaultRunRow => ({
+  status, error, startedAt: new Date(NOW - (minAgo + 5) * 60_000), finishedAt: new Date(NOW - minAgo * 60_000),
 });
 const other = (minAgo: number): NetworkFaultRunRow => ({
   status: "failed", error: "lint failed", startedAt: new Date(NOW - (minAgo + 5) * 60_000), finishedAt: new Date(NOW - minAgo * 60_000),
 });
 const ok = (minAgo: number): NetworkFaultRunRow => ({
   status: "succeeded", error: null, startedAt: new Date(NOW - (minAgo + 5) * 60_000), finishedAt: new Date(NOW - minAgo * 60_000),
+});
+
+describe("isNetworkFaultText", () => {
+  // LAC-10516: the hold shipped matching only the 12-14 wording. The adapter reworded to
+  // "Connection refused (ECONNREFUSED)" and the gate went blind for 1187 runs in 22h.
+  it.each([
+    ECONNREFUSED,
+    ENOTFOUND,
+    "API Error: connection refused",
+    "read ECONNRESET",
+    "connect EHOSTUNREACH 192.168.1.2:443",
+    "connect ETIMEDOUT 160.79.104.10:443",
+  ])("classifies %s as a network fault", (error) => {
+    expect(isNetworkFaultText(error)).toBe(true);
+  });
+
+  it.each(["lint failed", "connection pool exhausted", "Error: assertion failed", null, undefined])(
+    "does not classify %s as a network fault",
+    (error) => {
+      expect(isNetworkFaultText(error)).toBe(false);
+    },
+  );
 });
 
 describe("networkFaultHoldUntil", () => {
@@ -73,5 +98,17 @@ describe("networkFaultHoldUntil", () => {
     }
     const baseline = Math.floor(600 / 9);
     expect(spawns).toBeLessThanOrEqual(Math.ceil(baseline / 5));
+  });
+
+  it("replays the 2026-12-18 window: 3 consecutive ECONNREFUSED terminations hold the next start at least 5 min", () => {
+    // Measured gaps in that window: 746 of 1148 under 10 min, FE's own 143 averaged 9 min.
+    const rows = [fault(0, "failed", ECONNREFUSED), fault(9, "failed", ECONNREFUSED), fault(18, "failed", ECONNREFUSED)];
+    const until = networkFaultHoldUntil(rows, NOW);
+    expect(until - NOW).toBeGreaterThanOrEqual(NETWORK_FAULT_HOLD.baseMs);
+  });
+
+  it("holds across the two wordings mixed, as the window itself was (1169 ECONNREFUSED + 7 ENOTFOUND)", () => {
+    const rows = [fault(1, "failed", ECONNREFUSED), fault(10, "failed", ENOTFOUND), fault(20, "failed", ECONNREFUSED)];
+    expect(networkFaultHoldUntil(rows, NOW)).toBe(NOW - 60_000 + NETWORK_FAULT_HOLD.baseMs);
   });
 });
