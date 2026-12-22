@@ -150,7 +150,7 @@ import {
   withQueuedCommentIdsInRunContext,
 } from "../../lib/queued-comment-context.js";
 import { parseObject } from "../../adapters/utils.js";
-import { dispatchedMaxTurnsPerRun } from "./dispatched-max-turns.js";
+import { adapterDispatchRecord } from "./dispatched-max-turns.js";
 import { isExternalChatWaitAuthorizationContention } from "../native-runtime/chat-attachment-reuse.js";
 import { emitAgentTaskRun } from "../agent-task-run-telemetry.js";
 import {
@@ -2180,10 +2180,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               }
               const claimProfilePatchJson = JSON.stringify({
                 ...chatControlProfilePatch,
-                adapterDispatch: {
-                  adapterType: agent.adapterType,
-                  maxTurnsPerRun: dispatchedMaxTurnsPerRun(agent.adapterConfig),
-                },
+                adapterDispatch: adapterDispatchRecord(agent.adapterType, agent.adapterConfig),
               });
               if (authoritativeIds.length === 0) {
                 await withExternalAdmissionGuard(tx, run.companyId, run.agentId, async () => {
@@ -2366,7 +2363,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       : await withChatControlRecoveryGate(run, "claim", async (tx) => {
           const claimValues = {
             status: "running",
-            runnerProfileJson: sql`(case when jsonb_typeof(${heartbeatRuns.runnerProfileJson}) = 'object' then ${heartbeatRuns.runnerProfileJson} else '{}'::jsonb end) || ${JSON.stringify({ adapterDispatch: { adapterType: agent.adapterType, maxTurnsPerRun: dispatchedMaxTurnsPerRun(agent.adapterConfig) } })}::jsonb`,
+            runnerProfileJson: sql`(case when jsonb_typeof(${heartbeatRuns.runnerProfileJson}) = 'object' then ${heartbeatRuns.runnerProfileJson} else '{}'::jsonb end) || ${JSON.stringify({ adapterDispatch: adapterDispatchRecord(agent.adapterType, agent.adapterConfig) })}::jsonb`,
             ...legacyControllerClaim(run.runtimeMode),
             responsibleUserId,
             startedAt: run.startedAt ?? claimedAt,

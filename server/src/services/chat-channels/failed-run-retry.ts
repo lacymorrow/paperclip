@@ -108,6 +108,22 @@ const FAILED_CHAT_RETRY_DIAGNOSTICS = [FAILED_CHAT_RETRY_DIAGNOSTIC,
   "The exact failed chat request can no longer be retried safely. Check its current connection, access, and recovery state."];
 export type ChatFailedRetrySource = Awaited<ReturnType<ReturnType<typeof createChatFailedRunRetry>["failedChatRetrySource"]>>;
 
+// A dispatch-only profile carries the dispatch record and nothing else. Compare the shape rather
+// than the serialized bytes: a capped run also carries maxTurnsPerRun inside adapterDispatch
+// (LAC-10628), and that is still nothing but a dispatch record.
+function isPaperclipRunnerDispatchOnlyProfile(profile: unknown) {
+  if (typeof profile !== "object" || profile === null || Array.isArray(profile)) return false;
+  const keys = profile as Record<string, unknown>;
+  if (Object.keys(keys).length !== 1) return false;
+  const dispatch = keys.adapterDispatch;
+  if (typeof dispatch !== "object" || dispatch === null || Array.isArray(dispatch)) return false;
+  const record = dispatch as Record<string, unknown>;
+  if (record.adapterType !== "paperclip_runner") return false;
+  return Object.keys(record).every((key) => key === "adapterType"
+    || (key === "maxTurnsPerRun" && typeof record.maxTurnsPerRun === "number"));
+}
+
+
 export function newerAdmittedInboundWakeupQuery(
   tx: DbOrTransaction,
   input: {
@@ -327,7 +343,7 @@ export function createChatFailedRunRetry(db: Db, options: ChatFailedRunRetryOpti
       (!failedRetry && !workspacePreparation && run.errorCode !== "setup_failed") ||
       run.status !== "failed" || !run.finishedAt ||
       (failedRetry && run.sessionIdBefore !== null) ||
-      (dispatchOnlyProfile && JSON.stringify(run.runnerProfileJson) !== JSON.stringify({ adapterDispatch: { adapterType: "paperclip_runner" } })) ||
+      (dispatchOnlyProfile && !isPaperclipRunnerDispatchOnlyProfile(run.runnerProfileJson)) ||
       !diagnostic || run.error !== diagnostic ||
       (workspacePreparation && run.usageJson !== null &&
         Object.keys(run.usageJson).some(key => key !== "ledgerScope")) ||
