@@ -110,7 +110,13 @@ async function readBoardMessageRetrySource(db: Db, input: {
       sql`not exists (select 1 from jsonb_object_keys(case when jsonb_typeof(${heartbeatRuns.resultJson}) = 'object'
         then ${heartbeatRuns.resultJson} else '{}'::jsonb end) key
         where key not in ('effectiveTimeoutSec', 'executionRecovery', 'stopReason', 'timeoutConfigured', 'timeoutFired', 'timeoutSource', 'failureCause'))`,
-      sql`${heartbeatRuns.runnerProfileJson}->'adapterDispatch' = '{"adapterType":"paperclip_runner"}'::jsonb`,
+      // A dispatch-only profile is the dispatch record and nothing else. Compare the adapter and
+      // the key set rather than the serialized object: a capped run also carries maxTurnsPerRun
+      // (LAC-10628), and that is still nothing but a dispatch record.
+      sql`${heartbeatRuns.runnerProfileJson}->'adapterDispatch'->>'adapterType' = 'paperclip_runner'`,
+      sql`not exists (select 1 from jsonb_object_keys(case when jsonb_typeof(${heartbeatRuns.runnerProfileJson}->'adapterDispatch') = 'object'
+        then ${heartbeatRuns.runnerProfileJson}->'adapterDispatch' else '{}'::jsonb end) key
+        where key not in ('adapterType', 'maxTurnsPerRun'))`,
       sql`not exists (select 1 from jsonb_object_keys(case when jsonb_typeof(${heartbeatRuns.runnerProfileJson}) = 'object'
         then ${heartbeatRuns.runnerProfileJson} else '{}'::jsonb end) key
         where key not in ('adapterDispatch', 'aiConnectionNonAssigneeCommentWake', 'chatControlRecoveryAdmission'))`,
